@@ -22,6 +22,8 @@ import com.google.mlkit.vision.face.FaceLandmark
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import kotlin.coroutines.resume
 import kotlin.math.atan2
@@ -29,6 +31,26 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
+
+data class DetectedVideoFace(
+    val id: Int,
+    val thumbnail: Bitmap,
+    val originalEmbedding: FloatArray?,
+    val normCenterX: Float,
+    val normCenterY: Float
+)
+
+data class FaceMappingInput(
+    val targetFace: DetectedVideoFace,
+    val replacementBitmap: Bitmap
+)
+
+data class PreparedFaceMapping(
+    val targetFace: DetectedVideoFace,
+    val replacementBitmap: Bitmap,
+    val replacementFace: Face,
+    val replacementEmbedding: FloatArray?
+)
 
 class FaceSwapProcessor(private val context: Context) {
 
@@ -44,7 +66,6 @@ class FaceSwapProcessor(private val context: Context) {
     private val ortEnv: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
     private var arcFaceSession: OrtSession? = null
     private var inswapperSession: OrtSession? = null
-    private var cachedSourceEmbedding: FloatArray? = null
 
     fun hasOnnxModels(): Boolean {
         return try {
@@ -55,39 +76,122 @@ class FaceSwapProcessor(private val context: Context) {
         }
     }
 
-    suspend fun detectLargestFace(bitmap: Bitmap): Face? =
+    suspend fun detectAllFaces(bitmap: Bitmap): List<Face> =
         suspendCancellableCoroutine { cont ->
             val image = InputImage.fromBitmap(bitmap, 0)
             detector.process(image)
                 .addOnSuccessListener { faces ->
-                    val largest = faces.maxByOrNull { it.boundingBox.width() * it.boundingBox.height() }
-                    cont.resume(largest)
+                    cont.resume(faces.sortedBy { it.boundingBox.left })
                 }
                 .addOnFailureListener {
-                    cont.resume(null)
+                    cont.resume(emptyList())
                 }
         }
 
-    fun prepareSourceFace(sourceBitmap: Bitmap, sourceFace: Face) {
-        if (!hasOnnxModels()) return
-        ensureSessionsLoaded()
-        cachedSourceEmbedding = extractArcFaceEmbedding(sourceBitmap, sourceFace)
+    suspend fun detectLargestFace(bitmap: Bitmap): Face? {
+        val faces = detectAllFaces(bitmap)
+        return faces.maxByOrNull { it.boundingBox.width() * it.boundingBox.height() }
     }
 
-    suspend fun swapFrame(
-        sourceBitmap: Bitmap,
-        sourceFace: Face,
-        frameBitmap: Bitmap
-    ): Bitmap {
-        val targetFace = detectLargestFace(frameBitmap) ?: return frameBitmap
+    fun buildDetectedVideoFaces(frameBitmap: Bitmap, faces: List<Face>): List<DetectedVideoFace> {
+        if (hasOnnxModels()) {
+            ensureSessionsLoaded()
+        }
+        return faces.mapIndexed { idx, face ->
+            val box = clampRect(face.boundingBox, frameBitmap.width, frameBitmap.height)
+            val thumb = Bitmap.createBitmap(frameBitmap, box.left, box.top, box.width(), box.height())
+            val emb = if (hasOnnxModels()) extractArcFaceEmbedding(frameBitmap, face) else null
+            DetectedVideoFace(
+                id = idx,
+                thumbnail = thumb,
+                originalEmbedding = emb,
+                normCenterX = box.centerX().toFloat() / frameBitmap.width,
+                normCenterY = box.centerY().toFloat() / frameBitmap.height
+            )
+        }
+    }
 
-        val embedding = cachedSourceEmbedding
-        if (hasOnnxModels() && embedding != null && inswapperSession != null) {
-            val neural = runOnnxInswapper(frameBitmap, targetFace, embedding)
-            if (neural != null) return neural
+    suspend fun prepareMappings(inputs: List<FaceMappingInput>): List<PreparedFaceMapping> {
+        if (hasOnnxModels()) {
+            ensureSessionsLoaded()
+        }
+        return inputs.mapNotNull { item ->
+            val repFace = detectLargestFace(item.replacementBitmap) ?: return@mapNotNull null
+            val repEmb = if (hasOnnxModels()) extractArcFaceEmbedding(item.replacementBitmap, repFace) else null
+            PreparedFaceMapping(
+                targetFace = item.targetFace,
+                replacementBitmap = item.replacementBitmap,
+                replacementFace = repFace,
+                replacementEmbedding = repEmb
+            )
+        }
+    }
+
+    suspend fun swapFrameMulti(
+        frameBitmap: Bitmap,
+        mappings: List<PreparedFaceMapping>
+    ): Bitmap {
+        val frameFaces = detectAllFaces(frameBitmap)
+        if (frameFaces.isEmpty() || mappings.isEmpty()) return frameBitmap
+
+        var currentFrame = frameBitmap
+        val usedMappings = mutableSetOf<Int>()
+
+        for (frameFace in frameFaces) {
+            val matched = findBestMatchingMapping(frameBitmap, frameFace, mappings, usedMappings)
+                ?: continue
+            usedMappings.add(matched.targetFace.id)
+
+            val repEmb = matched.replacementEmbedding
+            currentFrame = if (hasOnnxModels() && repEmb != null && inswapperSession != null) {
+                runOnnxInswapper(currentFrame, frameFace, repEmb)
+                    ?: blendAlignedFaces(matched.replacementBitmap, currentFrame, matched.replacementFace, frameFace)
+            } else {
+                blendAlignedFaces(matched.replacementBitmap, currentFrame, matched.replacementFace, frameFace)
+            }
+        }
+        return currentFrame
+    }
+
+    private fun findBestMatchingMapping(
+        frameBitmap: Bitmap,
+        frameFace: Face,
+        mappings: List<PreparedFaceMapping>,
+        usedIds: Set<Int>
+    ): PreparedFaceMapping? {
+        val available = mappings.filter { it.targetFace.id !in usedIds }
+        if (available.isEmpty()) return null
+
+        if (hasOnnxModels() && arcFaceSession != null && available.any { it.targetFace.originalEmbedding != null }) {
+            val frameEmb = extractArcFaceEmbedding(frameBitmap, frameFace)
+            if (frameEmb != null) {
+                var bestMapping: PreparedFaceMapping? = null
+                var bestSim = 0.28f
+                for (m in available) {
+                    val targetEmb = m.targetFace.originalEmbedding ?: continue
+                    val sim = cosineSimilarity(frameEmb, targetEmb)
+                    if (sim > bestSim) {
+                        bestSim = sim
+                        bestMapping = m
+                    }
+                }
+                if (bestMapping != null) return bestMapping
+            }
         }
 
-        return blendAlignedFaces(sourceBitmap, frameBitmap, sourceFace, targetFace)
+        val cx = frameFace.boundingBox.centerX().toFloat() / frameBitmap.width
+        val cy = frameFace.boundingBox.centerY().toFloat() / frameBitmap.height
+        return available.minByOrNull { m ->
+            hypot((cx - m.targetFace.normCenterX).toDouble(), (cy - m.targetFace.normCenterY).toDouble())
+        }
+    }
+
+    private fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
+        var dot = 0f
+        for (i in a.indices) {
+            dot += a[i] * b[i]
+        }
+        return dot
     }
 
     private fun ensureSessionsLoaded() {
@@ -117,19 +221,20 @@ class FaceSwapProcessor(private val context: Context) {
         return outFile
     }
 
-    // استخراج بصمة الوجه 512-d من نموذج ArcFace (w600k_r50.onnx) بمقاس 112x112
     private fun extractArcFaceEmbedding(bitmap: Bitmap, face: Face): FloatArray? {
         val session = arcFaceSession ?: return null
         return try {
-            val crop = cropAndAlignFace(bitmap, face, 112)
+            val (crop, _) = cropSquarePaddedFace(bitmap, face, 112, 1.15f)
             val inputBuffer = bitmapToNchwFloatBuffer(crop, 112, normalizeMinusOneToOne = true)
             val inputName = session.inputNames.first()
             val tensor = OnnxTensor.createTensor(ortEnv, inputBuffer, longArrayOf(1, 3, 112, 112))
             tensor.use { t ->
                 session.run(mapOf(inputName to t)).use { results ->
-                    @Suppress("UNCHECKED_CAST")
-                    val raw = results[0].value as Array<FloatArray>
-                    l2Normalize(raw[0])
+                    val outTensor = results[0] as OnnxTensor
+                    val fb = outTensor.floatBuffer
+                    val arr = FloatArray(512)
+                    fb.get(arr)
+                    l2Normalize(arr)
                 }
             }
         } catch (e: Exception) {
@@ -138,7 +243,6 @@ class FaceSwapProcessor(private val context: Context) {
         }
     }
 
-    // تشغيل نموذج التبديل العصبي inswapper_128.onnx بمقاس 128x128
     private fun runOnnxInswapper(
         targetFrame: Bitmap,
         targetFace: Face,
@@ -146,12 +250,14 @@ class FaceSwapProcessor(private val context: Context) {
     ): Bitmap? {
         val session = inswapperSession ?: return null
         return try {
-            val tgtBox = clampRect(targetFace.boundingBox, targetFrame.width, targetFrame.height)
             val angle = eyeAngle(targetFace)
-            val aligned128 = cropAndAlignFace(targetFrame, targetFace, 128)
+            val (aligned128, paddedBox) = cropSquarePaddedFace(targetFrame, targetFace, 128, 1.25f)
 
             val targetBuffer = bitmapToNchwFloatBuffer(aligned128, 128, normalizeMinusOneToOne = false)
-            val sourceBuffer = FloatBuffer.wrap(sourceEmbedding)
+            val sourceBuffer = allocateDirectFloatBuffer(sourceEmbedding.size).apply {
+                put(sourceEmbedding)
+                rewind()
+            }
 
             val targetInputName = session.inputNames.firstOrNull { it.contains("target", true) }
                 ?: session.inputNames.elementAt(0)
@@ -165,22 +271,20 @@ class FaceSwapProcessor(private val context: Context) {
                 sourceTensor.use { tSrc ->
                     val inputs = mapOf(targetInputName to tTgt, sourceInputName to tSrc)
                     session.run(inputs).use { results ->
-                        @Suppress("UNCHECKED_CAST")
-                        val outArr = results[0].value as Array<Array<Array<FloatArray>>>
-                        nchwToBitmap(outArr[0], 128)
+                        val outTensor = results[0] as OnnxTensor
+                        floatBufferNchwToBitmap(outTensor.floatBuffer, 128)
                     }
                 }
             }
 
-            // إعادة تدوير الوجه المبدل لزاوية الفيديو ودمج الحواف بنعومة
-            val scaledBack = Bitmap.createScaledBitmap(swapped128, tgtBox.width(), tgtBox.height(), true)
+            val scaledBack = Bitmap.createScaledBitmap(swapped128, paddedBox.width(), paddedBox.height(), true)
             val rotatedBack = rotateBitmap(scaledBack, angle)
-            val feathered = applyOvalFeatherMask(rotatedBack)
+            val feathered = applyStrictOvalFeatherMask(rotatedBack)
 
             val result = targetFrame.copy(Bitmap.Config.ARGB_8888, true)
             val canvas = Canvas(result)
-            val drawX = tgtBox.centerX() - feathered.width / 2f
-            val drawY = tgtBox.centerY() - feathered.height / 2f
+            val drawX = paddedBox.centerX() - feathered.width / 2f
+            val drawY = paddedBox.centerY() - feathered.height / 2f
             canvas.drawBitmap(feathered, drawX, drawY, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
             result
         } catch (e: Exception) {
@@ -189,12 +293,32 @@ class FaceSwapProcessor(private val context: Context) {
         }
     }
 
-    private fun cropAndAlignFace(bitmap: Bitmap, face: Face, size: Int): Bitmap {
-        val box = clampRect(face.boundingBox, bitmap.width, bitmap.height)
-        val cropped = Bitmap.createBitmap(bitmap, box.left, box.top, box.width(), box.height())
+    private fun cropSquarePaddedFace(
+        bitmap: Bitmap,
+        face: Face,
+        size: Int,
+        scaleFactor: Float
+    ): Pair<Bitmap, Rect> {
+        val raw = face.boundingBox
+        val side = (max(raw.width(), raw.height()) * scaleFactor).toInt().coerceAtLeast(16)
+        val cx = raw.centerX()
+        val cy = raw.centerY()
+        val padded = clampRect(
+            Rect(cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2),
+            bitmap.width,
+            bitmap.height
+        )
+        val cropped = Bitmap.createBitmap(bitmap, padded.left, padded.top, padded.width(), padded.height())
         val angle = eyeAngle(face)
         val upright = rotateBitmap(cropped, -angle)
-        return Bitmap.createScaledBitmap(upright, size, size, true)
+        val resized = Bitmap.createScaledBitmap(upright, size, size, true)
+        return Pair(resized, padded)
+    }
+
+    private fun allocateDirectFloatBuffer(count: Int): FloatBuffer {
+        return ByteBuffer.allocateDirect(count * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
     }
 
     private fun bitmapToNchwFloatBuffer(
@@ -204,8 +328,8 @@ class FaceSwapProcessor(private val context: Context) {
     ): FloatBuffer {
         val pixels = IntArray(size * size)
         bitmap.getPixels(pixels, 0, size, 0, 0, size, size)
-        val buffer = FloatBuffer.allocate(3 * size * size)
         val planeSize = size * size
+        val buffer = allocateDirectFloatBuffer(3 * planeSize)
 
         for (i in 0 until planeSize) {
             val c = pixels[i]
@@ -227,16 +351,19 @@ class FaceSwapProcessor(private val context: Context) {
         return buffer
     }
 
-    private fun nchwToBitmap(tensor: Array<Array<FloatArray>>, size: Int): Bitmap {
+    private fun floatBufferNchwToBitmap(fb: FloatBuffer, size: Int): Bitmap {
+        val planeSize = size * size
+        val data = FloatArray(3 * planeSize)
+        fb.rewind()
+        fb.get(data)
+
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val pixels = IntArray(size * size)
-        for (y in 0 until size) {
-            for (x in 0 until size) {
-                val r = (tensor[0][y][x] * 255f).toInt().coerceIn(0, 255)
-                val g = (tensor[1][y][x] * 255f).toInt().coerceIn(0, 255)
-                val b = (tensor[2][y][x] * 255f).toInt().coerceIn(0, 255)
-                pixels[y * size + x] = Color.argb(255, r, g, b)
-            }
+        val pixels = IntArray(planeSize)
+        for (i in 0 until planeSize) {
+            val r = (data[i] * 255f).toInt().coerceIn(0, 255)
+            val g = (data[planeSize + i] * 255f).toInt().coerceIn(0, 255)
+            val b = (data[2 * planeSize + i] * 255f).toInt().coerceIn(0, 255)
+            pixels[i] = Color.argb(255, r, g, b)
         }
         bmp.setPixels(pixels, 0, size, 0, 0, size, size)
         return bmp
@@ -273,7 +400,7 @@ class FaceSwapProcessor(private val context: Context) {
         val scaledSrc = Bitmap.createScaledBitmap(croppedSrc, tgtBox.width(), tgtBox.height(), true)
         val rotatedSrc = rotateBitmap(scaledSrc, rotationDelta)
         val colorMatchedSrc = matchColorTone(rotatedSrc, target, tgtBox)
-        val featheredFace = applyOvalFeatherMask(colorMatchedSrc)
+        val featheredFace = applyStrictOvalFeatherMask(colorMatchedSrc)
 
         val result = target.copy(Bitmap.Config.ARGB_8888, true)
         val canvas = Canvas(result)
@@ -350,12 +477,13 @@ class FaceSwapProcessor(private val context: Context) {
         return Triple(rSum.toFloat() / count, gSum.toFloat() / count, bSum.toFloat() / count)
     }
 
-    private fun applyOvalFeatherMask(src: Bitmap): Bitmap {
+    // قناع بيضاوي ناعم يضمن شفافية تامة (0 alpha) عند الحواف لمنع ظهور أي مربع
+    private fun applyStrictOvalFeatherMask(src: Bitmap): Bitmap {
         val output = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
         val cx = src.width / 2f
         val cy = src.height / 2f
-        val radius = hypot(cx.toDouble(), cy.toDouble()).toFloat() * 0.68f
+        val radius = min(cx, cy) * 0.85f
 
         val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = RadialGradient(
@@ -363,11 +491,11 @@ class FaceSwapProcessor(private val context: Context) {
                 cy,
                 radius,
                 intArrayOf(Color.BLACK, Color.BLACK, Color.TRANSPARENT),
-                floatArrayOf(0f, 0.58f, 1f),
+                floatArrayOf(0f, 0.45f, 1f),
                 Shader.TileMode.CLAMP
             )
         }
-        canvas.drawOval(0f, 0f, src.width.toFloat(), src.height.toFloat(), maskPaint)
+        canvas.drawCircle(cx, cy, radius, maskPaint)
 
         val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)

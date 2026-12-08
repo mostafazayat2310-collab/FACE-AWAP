@@ -11,8 +11,8 @@ android {
         applicationId = "com.faceswap.pro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 4
+        versionName = "3.1"
     }
 
     buildTypes {
@@ -47,9 +47,6 @@ dependencies {
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    // Google ML Kit لكشف الوجه والملامح
     implementation("com.google.mlkit:face-detection:16.1.7")
-
-    // ONNX Runtime لتشغيل نماذج الذكاء الاصطناعي (w600k_r50.onnx + inswapper_128.onnx)
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.19.2")
 }

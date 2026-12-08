@@ -11,6 +11,7 @@ import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
 import android.view.Surface
+import com.google.mlkit.vision.face.Face
 import java.io.File
 import java.nio.ByteBuffer
 
@@ -19,14 +20,48 @@ class VideoFaceSwapProcessor(
     private val faceProcessor: FaceSwapProcessor
 ) {
 
-    suspend fun processVideo(
-        sourceFaceBitmap: Bitmap,
+    suspend fun scanVideoForFaces(videoUri: Uri): List<DetectedVideoFace> {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, videoUri)
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+
+            val sampleTimesMs = listOf(0L, 500L, 1000L, 1500L, 2500L)
+                .filter { it <= durationMs }
+                .ifEmpty { listOf(0L) }
+
+            var bestFrame: Bitmap? = null
+            var bestFaces: List<Face> = emptyList()
+
+            for (tMs in sampleTimesMs) {
+                val frame = retriever.getFrameAtTime(tMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                    ?: continue
+                val faces = faceProcessor.detectAllFaces(frame)
+                if (faces.size > bestFaces.size) {
+                    bestFaces = faces
+                    bestFrame = frame
+                }
+            }
+
+            val chosenFrame = bestFrame ?: return emptyList()
+            faceProcessor.buildDetectedVideoFaces(chosenFrame, bestFaces)
+        } catch (e: Exception) {
+            e.printStackTrace()
+            emptyList()
+        } finally {
+            retriever.release()
+        }
+    }
+
+    suspend fun processVideoMulti(
+        mappingInputs: List<FaceMappingInput>,
         videoUri: Uri,
         outputFile: File,
         onProgress: (Int) -> Unit
     ): Boolean {
-        val sourceFace = faceProcessor.detectLargestFace(sourceFaceBitmap) ?: return false
-        faceProcessor.prepareSourceFace(sourceFaceBitmap, sourceFace)
+        val preparedMappings = faceProcessor.prepareMappings(mappingInputs)
+        if (preparedMappings.isEmpty()) return false
 
         val retriever = MediaMetadataRetriever()
         return try {
@@ -47,8 +82,7 @@ class VideoFaceSwapProcessor(
             val tempVideoOnly = File(context.cacheDir, "temp_video_${System.currentTimeMillis()}.mp4")
             encodeProcessedFrames(
                 retriever,
-                sourceFaceBitmap,
-                sourceFace,
+                preparedMappings,
                 width,
                 height,
                 fps,
@@ -72,8 +106,7 @@ class VideoFaceSwapProcessor(
 
     private suspend fun encodeProcessedFrames(
         retriever: MediaMetadataRetriever,
-        sourceBitmap: Bitmap,
-        sourceFace: com.google.mlkit.vision.face.Face,
+        mappings: List<PreparedFaceMapping>,
         width: Int,
         height: Int,
         fps: Int,
@@ -105,7 +138,7 @@ class VideoFaceSwapProcessor(
                 val rawFrame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
                 if (rawFrame != null) {
                     val scaledFrame = Bitmap.createScaledBitmap(rawFrame, width, height, true)
-                    val swappedFrame = faceProcessor.swapFrame(sourceBitmap, sourceFace, scaledFrame)
+                    val swappedFrame = faceProcessor.swapFrameMulti(scaledFrame, mappings)
 
                     val canvas = inputSurface.lockCanvas(null)
                     try {
